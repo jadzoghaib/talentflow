@@ -1,0 +1,27 @@
+# Local n8n instance for the TalentFlow pipeline.
+# App runs on the host (node server/main.ts, port 8200); n8n reaches it via
+# host.docker.internal. Keys are injected as container env so workflow JSON
+# stays credential-free. N8N_BLOCK_ENV_ACCESS_IN_NODE=false lets HTTP nodes
+# read $env.* in expressions (how the workflows get URLs and tokens).
+services:
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: talentflow-n8n
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_SECURE_COOKIE=false
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - WEBHOOK_URL=http://localhost:5678/
+      - TALENTFLOW_BASE_URL=http://host.docker.internal:8200
+      - TALENTFLOW_API_TOKEN=${TALENTFLOW_API_TOKEN:-change-me-shared-secret}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+    volumes:
+      - n8n_data:/home/node/.n8n
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+volumes:
+  n8n_data:

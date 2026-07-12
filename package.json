@@ -1,0 +1,13 @@
+{
+  "name": "talentflow",
+  "version": "0.1.0",
+  "description": "TalentFlow — recruiter copilot on the TeamMatch engine. n8n-orchestrated candidate intake, LLM profile extraction, cold-start match scoring, recruiter review gates, and calibration reporting.",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node server/main.ts",
+    "bootstrap:n8n": "node scripts/bootstrap-n8n.mjs",
+    "test:e2e": "node scripts/e2e.mjs"
+  }
+}

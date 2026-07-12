@@ -1,0 +1,155 @@
+{
+  "name": "talentflow/intake-candidate",
+  "settings": { "executionOrder": "v1" },
+  "nodes": [
+    {
+      "id": "wh",
+      "name": "Candidate application (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-220, 300],
+      "webhookId": "dddd4444-0000-4000-8000-000000000010",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "talentflow-intake",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "validate",
+      "name": "Validate application",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [0, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// An application needs a name, an email, and enough CV text to extract a\n// profile from. Anything short of that takes the dead-letter branch.\nconst out = [];\nfor (const item of $input.all()) {\n  const b = item.json.body || {};\n  const reasons = [];\n  if (!b.name) reasons.push('missing name');\n  if (!b.email || !/.+@.+\\..+/.test(b.email)) reasons.push('missing/invalid email');\n  if (!b.cv_text || String(b.cv_text).trim().length < 40) reasons.push('cv_text missing or too short (<40 chars)');\n  if (reasons.length) out.push({ json: { invalid: true, reason: reasons.join('; '), raw: b } });\n  else out.push({ json: { invalid: false, name: b.name, email: b.email, cv_text: b.cv_text, source: b.source || 'form', personality: b.personality || null } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "ifbad",
+      "name": "Invalid application?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "parameters": {
+        "conditions": { "options": { "caseSensitive": true, "typeValidation": "loose", "version": 2 }, "combinator": "and",
+          "conditions": [{ "id": "c1", "leftValue": "={{ $json.invalid }}", "rightValue": "", "operator": { "type": "boolean", "operation": "true", "singleValue": true } }] },
+        "options": {}
+      }
+    },
+    {
+      "id": "deadletter",
+      "name": "Dead-letter the application",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 140],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/dead-letters",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ reason: $json.reason, raw: $json.raw, workflow: 'talentflow/intake-candidate', execution_id: $execution.id }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "register",
+      "name": "Register candidate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 440],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/candidates",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ name: $json.name, email: $json.email, cv_text: $json.cv_text, source: $json.source, personality: $json.personality, workflow: 'talentflow/intake-candidate', execution_id: $execution.id }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "ifdup",
+      "name": "Duplicate application?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [660, 440],
+      "parameters": {
+        "conditions": { "options": { "caseSensitive": true, "typeValidation": "loose", "version": 2 }, "combinator": "and",
+          "conditions": [{ "id": "c1", "leftValue": "={{ $json.duplicate }}", "rightValue": "", "operator": { "type": "boolean", "operation": "true", "singleValue": true } }] },
+        "options": {}
+      }
+    },
+    {
+      "id": "skipdup",
+      "name": "Skip duplicate (idempotent)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [880, 300],
+      "parameters": {}
+    },
+    {
+      "id": "prep",
+      "name": "Prep profile input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, 560],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{ json: { candidate_id: $json.candidate.id } }];"
+      }
+    },
+    {
+      "id": "execprofile",
+      "name": "Extract profile (sub-workflow)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [1100, 560],
+      "parameters": {
+        "workflowId": { "__rl": true, "value": "__WF_PROFILE__", "mode": "id" },
+        "workflowInputs": { "mappingMode": "autoMapInputData", "value": {}, "matchingColumns": [], "schema": [] },
+        "options": { "waitForSubWorkflow": true }
+      }
+    },
+    {
+      "id": "prepmatch",
+      "name": "Prep match input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1320, 560],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{ json: { candidate_id: $('Prep profile input').first().json.candidate_id } }];"
+      }
+    },
+    {
+      "id": "execmatch",
+      "name": "Match + review (sub-workflow)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [1540, 560],
+      "parameters": {
+        "workflowId": { "__rl": true, "value": "__WF_MATCH__", "mode": "id" },
+        "workflowInputs": { "mappingMode": "autoMapInputData", "value": {}, "matchingColumns": [], "schema": [] },
+        "options": { "waitForSubWorkflow": false }
+      }
+    }
+  ],
+  "connections": {
+    "Candidate application (webhook)": { "main": [[{ "node": "Validate application", "type": "main", "index": 0 }]] },
+    "Validate application": { "main": [[{ "node": "Invalid application?", "type": "main", "index": 0 }]] },
+    "Invalid application?": { "main": [
+      [{ "node": "Dead-letter the application", "type": "main", "index": 0 }],
+      [{ "node": "Register candidate", "type": "main", "index": 0 }]
+    ] },
+    "Register candidate": { "main": [[{ "node": "Duplicate application?", "type": "main", "index": 0 }]] },
+    "Duplicate application?": { "main": [
+      [{ "node": "Skip duplicate (idempotent)", "type": "main", "index": 0 }],
+      [{ "node": "Prep profile input", "type": "main", "index": 0 }]
+    ] },
+    "Prep profile input": { "main": [[{ "node": "Extract profile (sub-workflow)", "type": "main", "index": 0 }]] },
+    "Extract profile (sub-workflow)": { "main": [[{ "node": "Prep match input", "type": "main", "index": 0 }]] },
+    "Prep match input": { "main": [[{ "node": "Match + review (sub-workflow)", "type": "main", "index": 0 }]] }
+  }
+}

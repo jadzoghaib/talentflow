@@ -1,0 +1,113 @@
+{
+  "name": "talentflow/extract-profile",
+  "settings": { "executionOrder": "v1" },
+  "nodes": [
+    {
+      "id": "trg",
+      "name": "When called by parent workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [-220, 300],
+      "parameters": {}
+    },
+    {
+      "id": "getcand",
+      "name": "Fetch candidate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [0, 300],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "GET", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/candidates/{{ $json.candidate_id }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "getcatalog",
+      "name": "Fetch skill catalog",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 300],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "GET", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/catalog",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "options": {}
+      }
+    },
+    {
+      "id": "ifgroq",
+      "name": "Groq key configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [440, 300],
+      "parameters": {
+        "conditions": { "options": { "caseSensitive": true, "typeValidation": "loose", "version": 2 }, "combinator": "and",
+          "conditions": [{ "id": "c1", "leftValue": "={{ Boolean($env.GROQ_API_KEY) }}", "rightValue": "", "operator": { "type": "boolean", "operation": "true", "singleValue": true } }] },
+        "options": {}
+      }
+    },
+    {
+      "id": "llm",
+      "name": "Extract profile (Groq)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 180],
+      "retryOnFail": true, "maxTries": 2, "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST", "url": "https://api.groq.com/openai/v1/chat/completions",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $env.GROQ_API_KEY }}" }] },
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'llama-3.3-70b-versatile', temperature: 0.1, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'You extract a structured engineering profile from a CV. You MUST map skills ONLY to this exact catalog (drop anything not in it): ' + JSON.stringify($('Fetch skill catalog').first().json.skills) + '. Levels: ' + JSON.stringify($('Fetch skill catalog').first().json.levels) + ' (L3 junior .. L8 staff/principal). Role categories: ' + JSON.stringify($('Fetch skill catalog').first().json.roles) + '. Domains: ' + JSON.stringify($('Fetch skill catalog').first().json.domains) + '. Respond ONLY with JSON: {\"level\":\"L?\",\"role_category\":\"...\",\"years_experience\":number,\"primary_domain\":\"...\",\"skills\":[{\"skill\":\"<catalog value>\",\"proficiency\":1-5}],\"education\":{\"degree\":\"BS|MS|PhD\",\"field\":\"...\",\"university\":\"...\"},\"confidence\":0-1}' }, { role: 'user', content: $('Fetch candidate').first().json.candidate.cv_text } ] }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "noollm",
+      "name": "No LLM configured",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [660, 420],
+      "parameters": {}
+    },
+    {
+      "id": "parse",
+      "name": "Parse profile (LLM or heuristic)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Prefer the LLM extraction. If no key or the call failed, fall back to a\n// keyword heuristic over the CV text against the catalog — the pipeline still\n// produces a scoreable profile rather than stalling.\nconst cand = $('Fetch candidate').first().json.candidate;\nconst catalog = $('Fetch skill catalog').first().json;\nlet profile = null, model = null;\ntry {\n  const resp = $input.first().json;\n  const content = resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content;\n  if (content) { profile = JSON.parse(content); model = 'groq/llama-3.3-70b-versatile'; }\n} catch (e) { profile = null; }\nif (!profile) {\n  const cv = (cand.cv_text || '').toLowerCase();\n  const skills = [];\n  for (const s of catalog.skills) { if (cv.includes(s.toLowerCase()) || cv.includes(s.split('/')[0].toLowerCase())) skills.push({ skill: s, proficiency: 3 }); }\n  const yrsMatch = cv.match(/(\\d+)\\+?\\s*years?/);\n  const years = yrsMatch ? Number(yrsMatch[1]) : 2;\n  const level = years >= 8 ? 'L6' : years >= 5 ? 'L5' : years >= 3 ? 'L4' : 'L3';\n  const role = years >= 8 ? 'Staff' : years >= 5 ? 'Senior' : years >= 2 ? 'Mid' : 'Junior';\n  let domain = 'Undecided';\n  for (const d of catalog.domains) { if (d !== 'Undecided' && cv.includes(d.toLowerCase())) { domain = d; break; } }\n  profile = { level, role_category: role, years_experience: years, primary_domain: domain, skills, education: null, confidence: 0.4 };\n  model = 'heuristic-fallback';\n}\nprofile.personality = cand.personality ? (typeof cand.personality === 'string' ? JSON.parse(cand.personality) : cand.personality) : null;\nprofile.model = model;\nprofile.workflow = 'talentflow/extract-profile';\nprofile.execution_id = $execution.id;\nprofile.candidate_id = cand.id;\nreturn [{ json: profile }];"
+      }
+    },
+    {
+      "id": "store",
+      "name": "Store extracted profile",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1100, 300],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/candidates/{{ $json.candidate_id }}/profile",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "When called by parent workflow": { "main": [[{ "node": "Fetch candidate", "type": "main", "index": 0 }]] },
+    "Fetch candidate": { "main": [[{ "node": "Fetch skill catalog", "type": "main", "index": 0 }]] },
+    "Fetch skill catalog": { "main": [[{ "node": "Groq key configured?", "type": "main", "index": 0 }]] },
+    "Groq key configured?": { "main": [
+      [{ "node": "Extract profile (Groq)", "type": "main", "index": 0 }],
+      [{ "node": "No LLM configured", "type": "main", "index": 0 }]
+    ] },
+    "Extract profile (Groq)": { "main": [[{ "node": "Parse profile (LLM or heuristic)", "type": "main", "index": 0 }]] },
+    "No LLM configured": { "main": [[{ "node": "Parse profile (LLM or heuristic)", "type": "main", "index": 0 }]] },
+    "Parse profile (LLM or heuristic)": { "main": [[{ "node": "Store extracted profile", "type": "main", "index": 0 }]] }
+  }
+}

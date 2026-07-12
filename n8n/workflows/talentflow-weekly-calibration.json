@@ -1,0 +1,68 @@
+{
+  "name": "talentflow/weekly-calibration",
+  "settings": { "executionOrder": "v1" },
+  "nodes": [
+    {
+      "id": "sched",
+      "name": "Every Monday 08:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-220, 220],
+      "parameters": { "rule": { "interval": [{ "field": "weeks", "triggerAtDay": [1], "triggerAtHour": 8, "triggerAtMinute": 0 }] } }
+    },
+    {
+      "id": "runnow",
+      "name": "Run now (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-220, 400],
+      "webhookId": "ffff6666-0000-4000-8000-000000000012",
+      "parameters": { "httpMethod": "POST", "path": "talentflow-calibration-now", "responseMode": "onReceived", "options": {} }
+    },
+    {
+      "id": "getdata",
+      "name": "Fetch calibration data",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [0, 300],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "GET", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/calibration-data",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "options": {}
+      }
+    },
+    {
+      "id": "compose",
+      "name": "Compute calibration signals",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Turn raw funnel data into a recruiter-facing calibration report and the\n// numbers that would feed a re-ranking loop:\n//  - engine agreement: did advanced candidates actually have a strong match?\n//  - threshold pressure: advanced-but-weak (raise recall) vs rejected-but-strong\n//    (model over-confident) tension around the strong-match line.\n//  - dropped skills: catalog gaps the extractor keeps discarding.\nconst d = $json;\nconst adv = d.advanced || [], rej = d.rejected || [];\nconst advStrong = adv.filter(a => (a.strong_matches || 0) > 0).length;\nconst advWeak = adv.filter(a => (a.strong_matches || 0) === 0);\nconst rejStrong = rej.filter(r => (r.top_score || 0) >= d.strong_threshold);\nconst agreement = adv.length ? Math.round(100 * advStrong / adv.length) : null;\nconst funnel = Object.fromEntries((d.funnel || []).map(f => [f.status, f.n]));\nconst droppedTop = Object.entries(d.dropped_skills || {}).sort((a, b) => b[1] - a[1]).slice(0, 6);\nconst lines = [\n  `# TalentFlow weekly calibration`,\n  ``,\n  `**Funnel:** received ${funnel.received || 0} · scored ${funnel.scored || 0} · in review ${funnel.in_review || 0} · advanced ${funnel.advanced || 0} · rejected ${funnel.rejected || 0}`,\n  ``,\n  `## Engine ↔ recruiter agreement`,\n  agreement == null ? '- No advanced candidates yet.' : `- ${agreement}% of advanced candidates had a strong match (score ≥ ${d.strong_threshold}). ${advStrong}/${adv.length}.`,\n  advWeak.length ? `- **${advWeak.length} advanced below threshold** — recruiters see fit the model underweights: ${advWeak.map(a => a.name).join(', ')}. Candidates to review for recall.` : '- No advanced-but-weak cases.',\n  rejStrong.length ? `- **${rejStrong.length} rejected despite a strong match** — possible model over-confidence: ${rejStrong.map(r => r.name).join(', ')}.` : '- No rejected-but-strong cases.',\n  ``,\n  `## Catalog gaps (skills the extractor dropped)`,\n  droppedTop.length ? droppedTop.map(([s, n]) => `- \\`${s}\\` — dropped ${n}×`).join('\\n') : '- None. Extraction stayed within the catalog.',\n  ``,\n  `## Recommended actions`,\n  advWeak.length ? `- Consider lowering the strong-match threshold or reweighting toward recruiter-valued signals.` : `- Threshold looks well-placed against recruiter behavior.`,\n  droppedTop.length ? `- Review dropped skills for catalog additions so future candidates aren't under-scored.` : `- Catalog coverage is holding.`,\n];\nconst stats = { agreement_pct: agreement, advanced: adv.length, advanced_strong: advStrong, advanced_weak: advWeak.length, rejected_strong: rejStrong.length, dropped_skills: d.dropped_skills };\nreturn [{ json: { period: 'weekly', body_md: lines.join('\\n'), stats, workflow: 'talentflow/weekly-calibration', execution_id: $execution.id } }];"
+      }
+    },
+    {
+      "id": "store",
+      "name": "Store calibration report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 300],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/reports",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Every Monday 08:00": { "main": [[{ "node": "Fetch calibration data", "type": "main", "index": 0 }]] },
+    "Run now (webhook)": { "main": [[{ "node": "Fetch calibration data", "type": "main", "index": 0 }]] },
+    "Fetch calibration data": { "main": [[{ "node": "Compute calibration signals", "type": "main", "index": 0 }]] },
+    "Compute calibration signals": { "main": [[{ "node": "Store calibration report", "type": "main", "index": 0 }]] }
+  }
+}

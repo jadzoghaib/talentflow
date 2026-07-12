@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TalentFlow — Recruiter Copilot</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div id="topbar">
+  <span class="brand">TALENTFLOW<small>RECRUITER COPILOT · TEAMMATCH ENGINE</small></span>
+  <div id="stats"></div>
+  <span class="subtle"><span id="n8n-dot"></span><span id="n8n-label">n8n</span></span>
+  <select id="persona-select"></select>
+  <button class="btn primary" id="fire-btn">Submit application</button>
+</div>
+
+<div id="layout">
+  <div class="col" id="queue-col">
+    <div class="col-head">
+      <span>Candidate funnel</span>
+      <select id="status-filter" style="font-size:10px;padding:2px 6px">
+        <option value="">all</option>
+        <option value="in_review">in review</option>
+        <option value="advanced">advanced</option>
+        <option value="rejected">rejected</option>
+        <option value="scored">scored</option>
+      </select>
+    </div>
+    <div id="queue-list"><div class="empty">No candidates yet — submit an application.</div></div>
+  </div>
+
+  <div class="col" id="detail-col">
+    <div id="detail"><div class="empty">Select a candidate, or submit an application to watch the pipeline parse, score, and queue it for review.</div></div>
+  </div>
+
+  <div class="col" id="rail">
+    <div class="tabs">
+      <button class="tab active" data-tab="feed">Funnel</button>
+      <button class="tab" data-tab="ops">n8n Ops</button>
+      <button class="tab" data-tab="audit">Audit</button>
+      <button class="tab" data-tab="reports">Calibration</button>
+      <button class="tab" data-tab="dead">Rejects</button>
+    </div>
+    <div id="rail-body"></div>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

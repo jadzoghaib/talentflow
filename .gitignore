@@ -1,0 +1,4 @@
+node_modules/
+data/talentflow.db
+data/talentflow.db-*
+.env

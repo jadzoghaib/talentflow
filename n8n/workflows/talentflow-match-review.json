@@ -1,0 +1,174 @@
+{
+  "name": "talentflow/match-review",
+  "settings": { "executionOrder": "v1" },
+  "nodes": [
+    {
+      "id": "trg",
+      "name": "When called by parent workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [-240, 300],
+      "parameters": {}
+    },
+    {
+      "id": "score",
+      "name": "Score candidate (TeamMatch engine)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-20, 300],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/candidates/{{ $json.candidate_id }}/score",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ workflow: 'talentflow/match-review', execution_id: $execution.id }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "getctx",
+      "name": "Fetch summary context",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [200, 300],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "GET", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/candidates/{{ $('Score candidate (TeamMatch engine)').first().json.candidate_id }}/summary-context",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "options": {}
+      }
+    },
+    {
+      "id": "ifgroq",
+      "name": "Groq key configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [420, 300],
+      "parameters": {
+        "conditions": { "options": { "caseSensitive": true, "typeValidation": "loose", "version": 2 }, "combinator": "and",
+          "conditions": [{ "id": "c1", "leftValue": "={{ Boolean($env.GROQ_API_KEY) }}", "rightValue": "", "operator": { "type": "boolean", "operation": "true", "singleValue": true } }] },
+        "options": {}
+      }
+    },
+    {
+      "id": "llmfit",
+      "name": "Fit summary — top match (Groq)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 180],
+      "retryOnFail": true, "maxTries": 2, "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST", "url": "https://api.groq.com/openai/v1/chat/completions",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $env.GROQ_API_KEY }}" }] },
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'llama-3.3-70b-versatile', temperature: 0.3, messages: [ { role: 'system', content: 'You are a technical recruiter. In <=110 words of markdown, explain why this candidate fits (or does not fit) the top-ranked open role. Reference the concrete signal breakdown (skill/history/personality/level). Be candid about gaps. No preamble.' }, { role: 'user', content: JSON.stringify({ candidate: $('Fetch summary context').first().json.candidate, top_match: $('Fetch summary context').first().json.matches[0], strong_threshold: $('Fetch summary context').first().json.strong_threshold }) } ] }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "nofit",
+      "name": "No LLM configured",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [640, 420],
+      "parameters": {}
+    },
+    {
+      "id": "buildsummary",
+      "name": "Build fit summary (LLM or template)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const ctx = $('Fetch summary context').first().json;\nconst top = ctx.matches[0];\nlet summary = null, model = null;\ntry {\n  const resp = $input.first().json;\n  const content = resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content;\n  if (content) { summary = content; model = 'groq/llama-3.3-70b-versatile'; }\n} catch (e) {}\nif (!summary) {\n  const b = top.breakdown;\n  summary = [`**${ctx.candidate.name}** → **${top.title}** (${top.domain}) — score ${top.score}/10 ${top.strong ? '(strong match)' : '(below threshold ' + ctx.strong_threshold + ')'}`,\n    ``, `Signals: skill ${b.skill}, history ${b.history}, personality ${b.personality}, level ${b.level}.`,\n    `Segment: ${top.segment}. Level ${ctx.candidate.level}, ${ctx.candidate.years_experience || '?'}y exp.`].join('\\n');\n  model = 'template';\n}\nreturn [{ json: { candidate_id: ctx.candidate_id || $('Score candidate (TeamMatch engine)').first().json.candidate_id, project_id: top.project_id, fit_summary_md: summary, model, top_score: top.score, strong: top.strong } }];"
+      }
+    },
+    {
+      "id": "storesummary",
+      "name": "Store fit summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 300],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/matches/{{ $json.candidate_id }}/{{ $json.project_id }}/summary",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ fit_summary_md: $json.fit_summary_md, model: $json.model, workflow: 'talentflow/match-review', execution_id: $execution.id }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "openreview",
+      "name": "Open recruiter review task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1300, 300],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/review-tasks",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ candidate_id: $('Build fit summary (LLM or template)').first().json.candidate_id, resume_url: $execution.resumeUrl, sla_hours: 48, workflow: 'talentflow/match-review', execution_id: $execution.id }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "wait",
+      "name": "Await recruiter decision",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1520, 300],
+      "webhookId": "eeee5555-0000-4000-8000-000000000011",
+      "parameters": {
+        "resume": "webhook", "httpMethod": "POST",
+        "limitWaitTime": true, "limitType": "afterTimeInterval", "resumeAmount": 48, "resumeUnit": "hours",
+        "options": {}
+      }
+    },
+    {
+      "id": "readdecision",
+      "name": "Read decision (or SLA breach)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Resumed by the recruiter's decision (webhook) or by the 48h SLA timeout.\nconst body = ($input.first().json && $input.first().json.body) || {};\nconst cid = $('Build fit summary (LLM or template)').first().json.candidate_id;\nconst decision = body.decision || 'escalated';\nreturn [{ json: { candidate_id: cid, decision, chosen_project_id: body.chosen_project_id || null, decided_by: body.decided_by || 'sla-timeout', note: body.note || (body.decision ? null : 'no recruiter decision within 48h SLA') } }];"
+      }
+    },
+    {
+      "id": "logoutcome",
+      "name": "Log funnel outcome",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1960, 300],
+      "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST", "url": "={{ $env.TALENTFLOW_BASE_URL }}/api/outcomes",
+        "sendHeaders": true, "headerParameters": { "parameters": [{ "name": "X-TalentFlow-Token", "value": "={{ $env.TALENTFLOW_API_TOKEN }}" }] },
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ candidate_id: $json.candidate_id, kind: $json.decision === 'advance' ? 'advanced' : ($json.decision === 'reject' ? 'rejected' : 'escalated'), detail: { chosen_project: $json.chosen_project_id, decided_by: $json.decided_by, note: $json.note }, actor: $json.decided_by, workflow: 'talentflow/match-review', execution_id: $execution.id }) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "When called by parent workflow": { "main": [[{ "node": "Score candidate (TeamMatch engine)", "type": "main", "index": 0 }]] },
+    "Score candidate (TeamMatch engine)": { "main": [[{ "node": "Fetch summary context", "type": "main", "index": 0 }]] },
+    "Fetch summary context": { "main": [[{ "node": "Groq key configured?", "type": "main", "index": 0 }]] },
+    "Groq key configured?": { "main": [
+      [{ "node": "Fit summary — top match (Groq)", "type": "main", "index": 0 }],
+      [{ "node": "No LLM configured", "type": "main", "index": 0 }]
+    ] },
+    "Fit summary — top match (Groq)": { "main": [[{ "node": "Build fit summary (LLM or template)", "type": "main", "index": 0 }]] },
+    "No LLM configured": { "main": [[{ "node": "Build fit summary (LLM or template)", "type": "main", "index": 0 }]] },
+    "Build fit summary (LLM or template)": { "main": [[{ "node": "Store fit summary", "type": "main", "index": 0 }]] },
+    "Store fit summary": { "main": [[{ "node": "Open recruiter review task", "type": "main", "index": 0 }]] },
+    "Open recruiter review task": { "main": [[{ "node": "Await recruiter decision", "type": "main", "index": 0 }]] },
+    "Await recruiter decision": { "main": [[{ "node": "Read decision (or SLA breach)", "type": "main", "index": 0 }]] },
+    "Read decision (or SLA breach)": { "main": [[{ "node": "Log funnel outcome", "type": "main", "index": 0 }]] }
+  }
+}
