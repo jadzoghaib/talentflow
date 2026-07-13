@@ -154,6 +154,7 @@ route('GET', '/api/candidates/:id/summary-context', (req, res) => {
     FROM matches m JOIN projects p ON p.project_id = m.project_id
     WHERE m.candidate_id = ? ORDER BY m.rank`, id);
   json(res, 200, {
+    candidate_id: id,
     candidate: {
       name: cand.name, level: cand.level, role_category: cand.role_category,
       years_experience: cand.years_experience, primary_domain: cand.primary_domain,
@@ -198,6 +199,12 @@ route('POST', '/api/outcomes', (req, res) => {
   const [wf, ex] = prov(b);
   const id = run('INSERT INTO outcomes (candidate_id, kind, detail, actor) VALUES (?,?,?,?)',
     Number(b.candidate_id), b.kind, JSON.stringify(b.detail ?? null), b.actor || 'n8n');
+  // SLA breach: the workflow's Wait timed out with no decision — surface it on
+  // the review task itself, not just the outcome log.
+  if (b.kind === 'escalated') {
+    run("UPDATE review_tasks SET status='escalated' WHERE candidate_id = ? AND status = 'open'",
+      Number(b.candidate_id));
+  }
   logEvent(`outcome.${b.kind}`, 'candidate', Number(b.candidate_id), b.actor || 'n8n', b.detail, wf, ex);
   json(res, 201, { id });
 }, true);
