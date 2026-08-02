@@ -5,7 +5,9 @@
 # read $env.* in expressions (how the workflows get URLs and tokens).
 services:
   n8n:
-    image: n8nio/n8n:latest
+    # Pinned: workflows are validated against this exact n8n version. `latest`
+    # would silently pull a future breaking release on someone else's clone.
+    image: n8nio/n8n:2.32.7
     container_name: talentflow-n8n
     ports:
       - "5678:5678"
