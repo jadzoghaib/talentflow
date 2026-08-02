@@ -37,14 +37,26 @@ Specs with failure branches and test cases: [docs/workflows.md](docs/workflows.m
 
 ## Quick start
 
-Prereqs: Node ≥ 24 (no npm install needed — zero dependencies), an n8n instance (Docker: `docker compose up -d`).
+Prereqs: Node ≥ 24 (no npm install needed — zero dependencies) and Docker.
 
 ```bash
-cp .env.example .env        # open n8n (http://localhost:5678), finish owner setup,
-                            # create an API key (Settings -> n8n API) -> N8N_API_KEY
+# 1. configure FIRST — docker compose reads .env to inject TALENTFLOW_API_TOKEN
+#    and GROQ_API_KEY into the container. Starting n8n before .env exists gives
+#    the container the placeholder token, and n8n->app callbacks then 401.
+cp .env.example .env
 
+# 2. n8n (image pinned to the validated version)
+docker compose up -d
+#    open http://localhost:5678, finish owner setup, create an API key
+#    (Settings -> n8n API), paste into .env as N8N_API_KEY, then re-inject:
+#    docker compose up -d --force-recreate
+
+# 3. workflows + app
 node scripts/bootstrap-n8n.mjs   # import + activate the 4 workflows (idempotent)
 node server/main.ts              # http://localhost:8200 (75 open roles seeded)
+
+# 4. prove the whole loop works (optional)
+node scripts/e2e.mjs             # intake -> extraction -> scoring -> review -> resume
 ```
 
 ### Demo in 60 seconds
