@@ -71,6 +71,52 @@ node scripts/e2e.mjs             # intake -> extraction -> scoring -> review -> 
 
 `GROQ_API_KEY` enables LLM extraction + fit summaries (deterministic fallbacks otherwise). Keys live in `.env` / container env only — never in workflow JSON. See `.env.example`.
 
+## Reproducing everything from zero
+
+Written for the case where the local checkout and **all Docker state are gone**.
+
+```bash
+# 0. (optional) wipe every trace of this project's Docker state
+docker compose down -v                  # container + named volume
+docker rmi n8nio/n8n:2.32.7             # the pinned image
+
+# 1. the code
+git clone https://github.com/jadzoghaib/talentflow.git
+cd talentflow
+
+# 2. secrets FIRST — compose bakes these into the container at create time.
+#    Starting n8n before .env exists gives it the placeholder token, and every
+#    n8n->app callback then 401s.
+cp .env.example .env
+#    set TALENTFLOW_API_TOKEN (any shared secret); GROQ_API_KEY optional
+
+# 3. n8n (image pinned; docker pulls it automatically)
+docker compose up -d
+#    http://localhost:5678 -> owner setup -> Settings -> n8n API -> create key
+#    -> paste into .env as N8N_API_KEY
+docker compose up -d --force-recreate   # re-inject the edited .env
+
+# 4. workflows + app  (no npm install — zero dependencies)
+node scripts/bootstrap-n8n.mjs          # imports + activates the 4 workflows
+node server/main.ts                     # http://localhost:8200
+
+# 5. prove the whole loop end to end
+node scripts/e2e.mjs
+#    intake -> extraction -> scoring -> review gate -> resume -> outcome
+```
+
+`scripts/e2e.mjs` is the real check: it drives a candidate through the live
+pipeline and asserts the paused n8n execution actually resumes. If it passes,
+the rebuild is correct.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| n8n→app calls 401 | container holds the placeholder token (`.env` written after `up`) | `docker compose up -d --force-recreate` |
+| *access to env vars denied* in expressions | `N8N_BLOCK_ENV_ACCESS_IN_NODE` not false | already set in `docker-compose.yml`; recreate the container |
+| n8n can't reach the app on Windows | `localhost` resolves to IPv6 in the container | compose uses `host.docker.internal`; leave `TALENTFLOW_BASE_URL` alone |
+| Parent workflow won't activate | sub-workflows must be published first | re-run `bootstrap-n8n.mjs` (leaves before parents) |
+| `node server/main.ts` fails to start | Node < 24 (needs `node:sqlite` + TS type-stripping) | upgrade to Node 24+ |
+
 ## Stack
 
 Node 24 (`node:sqlite`, native TS type-stripping, zero npm dependencies) · n8n (self-hosted) · Groq Llama-3.3-70b · vendored TeamMatch engine (see [vendor/teammatch/NOTICE.md](vendor/teammatch/NOTICE.md))
