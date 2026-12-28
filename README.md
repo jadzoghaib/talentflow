@@ -71,6 +71,15 @@ node scripts/e2e.mjs             # intake -> extraction -> scoring -> review -> 
 
 `GROQ_API_KEY` enables LLM extraction + fit summaries (deterministic fallbacks otherwise). Keys live in `.env` / container env only — never in workflow JSON. See `.env.example`.
 
+The app warns at start while `TALENTFLOW_API_TOKEN` still has the example value. Set `TALENTFLOW_UI_PASSWORD` to put the recruiter pages behind a password (needed if the port is reachable by others).
+
+## Tests
+
+```bash
+npm test        # app and no-AI extraction, no n8n, Docker or key needed
+npm run test:e2e  # the whole loop, with n8n running
+```
+
 ## Reproducing everything from zero
 
 Written for the case where the local checkout and **all Docker state are gone**.

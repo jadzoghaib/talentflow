@@ -9,8 +9,10 @@
 const APP = `http://localhost:${process.env.TALENTFLOW_PORT || 8200}`;
 const EMAIL = `e2e-${Date.now()}@example.com`;
 
+const password = process.env.TALENTFLOW_UI_PASSWORD;
+const headers = { 'Content-Type': 'application/json', ...(password && { Authorization: `Basic ${Buffer.from(`e2e:${password}`).toString('base64')}` }) };
 const api = async (path, opts = {}) => {
-  const r = await fetch(`${APP}${path}`, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  const r = await fetch(`${APP}${path}`, { headers, ...opts });
   if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
   return r.json();
 };

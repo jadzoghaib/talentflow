@@ -1,10 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const DB_PATH = join(ROOT, 'data', 'talentflow.db');
+const DB_PATH = process.env.TALENTFLOW_DB || join(ROOT, 'data', 'talentflow.db');
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
@@ -125,6 +125,12 @@ export function one<T = Record<string, unknown>>(sql: string, ...params: unknown
 export function run(sql: string, ...params: unknown[]): number {
   const r = db.prepare(sql).run(...params);
   return Number(r.lastInsertRowid);
+}
+
+/** All of the changes in `fn`, or none of them. */
+export function inTransaction(fn: () => void): void {
+  db.exec('BEGIN');
+  try { fn(); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 
 export function logEvent(kind: string, objectType: string, objectId: number | null,

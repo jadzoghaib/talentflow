@@ -130,10 +130,10 @@ async function renderDetail() {
     ${c.extraction && c.extraction.dropped_skills && c.extraction.dropped_skills.length ? `<div class="subtle" style="margin-top:8px">⚠ extractor dropped non-catalog skills: ${c.extraction.dropped_skills.map(esc).join(', ')}</div>` : ''}
   </div>
 
-  ${review && review.status === 'open' ? `
+  ${review && review.status !== 'decided' ? `
   <div class="dsec"><h3>Recruiter decision required <span class="chip" style="color:var(--weak);border-color:var(--weak)">SLA ${review.sla_hours}h</span></h3>
     <div class="review-box">
-      <div class="subtle">The intake pipeline is paused on an n8n Wait node awaiting your call. Advancing resumes the workflow and logs the outcome.</div>
+      <div class="subtle">${review.status === 'escalated' ? `No decision was made within ${review.sla_hours} hours, so this review was escalated. You can still decide.` : 'The intake pipeline is paused on an n8n Wait node awaiting your call. Advancing resumes the workflow and logs the outcome.'}</div>
       <div class="review-actions">
         <select id="advance-project">
           <option value="">— pick a role to advance for —</option>
@@ -170,7 +170,7 @@ async function renderDetail() {
   <div class="dsec"><h3>Audit timeline</h3>
     ${d.events.map(e => `<div class="evt"><span class="t">${t(e.at)}</span><span><span class="kind">${e.kind}</span> <span class="actor">${esc(e.actor)}</span></span></div>`).join('')}</div>`;
 
-  if (review && review.status === 'open') {
+  if (review && review.status !== 'decided') {
     $('#btn-advance').onclick = () => decide(review.id, 'advance', $('#advance-project').value);
     $('#btn-reject').onclick = () => decide(review.id, 'reject', null);
   }
@@ -185,7 +185,7 @@ async function decide(reviewId, decision, projectId) {
   try {
     const r = await api(`/api/review-tasks/${reviewId}/decision`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision, chosen_project_id: projectId, decided_by: actor }) });
-    toast(r.n8n_resumed ? `${decision === 'advance' ? 'Advanced' : 'Rejected'} — n8n workflow resumed (${r.n8n_detail})` : `Recorded, n8n resume failed: ${r.n8n_detail}`);
+    toast(r.n8n_resumed ? `${decision === 'advance' ? 'Advanced' : 'Rejected'} — n8n workflow resumed (${r.n8n_detail})` : `${decision === 'advance' ? 'Advanced' : 'Rejected'}. The app logged the outcome itself, n8n was not resumed (${r.n8n_detail})`);
   } catch (e) { toast('Failed: ' + e.message); }
   setTimeout(() => { renderDetail(); refreshQueue(); refreshStats(); }, 700);
 }
