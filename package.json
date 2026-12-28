@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node server/main.ts",
     "bootstrap:n8n": "node scripts/bootstrap-n8n.mjs",
+    "test": "node --test --test-force-exit test/app.test.ts",
     "test:e2e": "node scripts/e2e.mjs"
   }
 }

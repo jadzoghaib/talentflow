@@ -11,9 +11,10 @@
  */
 import './env.ts';   // must load .env before anything reads process.env
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
-import { readFileSync, existsSync } from 'node:fs';
-import { join, extname } from 'node:path';
-import { db, q, one, run, logEvent, ROOT } from './db.ts';
+import { readFileSync, statSync } from 'node:fs';
+import { join, extname, sep } from 'node:path';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { q, one, run, logEvent, inTransaction, ROOT } from './db.ts';
 import { seedProjects } from './csv.ts';
 import { scoreCandidate, type CandidateRow } from './engine.ts';
 import * as n8n from './n8n.ts';
@@ -21,7 +22,10 @@ import { firePersona, PERSONAS } from './sim.ts';
 import { SKILLS_CATALOG, EMPLOYEE_DOMAINS, LEVELS, EMPLOYEE_ROLES } from '../vendor/teammatch/catalog.ts';
 
 const PORT = Number(process.env.TALENTFLOW_PORT || 8200);
-const TOKEN = process.env.TALENTFLOW_API_TOKEN || 'change-me-shared-secret';
+const DEFAULT_TOKEN = 'change-me-shared-secret';
+const TOKEN = process.env.TALENTFLOW_API_TOKEN || DEFAULT_TOKEN;
+// Optional. When set, the recruiter pages and API ask for it (any user name).
+const UI_PASSWORD = process.env.TALENTFLOW_UI_PASSWORD || '';
 const STRONG_THRESHOLD = 6.0;
 
 seedProjects();
@@ -44,11 +48,61 @@ function json(res: ServerResponse, code: number, data: unknown) {
 }
 function prov(b: any): [string | null, string | null] { return [b?.workflow ?? null, b?.execution_id ?? null]; }
 
+const digest = (s: string) => createHash('sha256').update(s).digest();
+const same = (a: string, b: string) => timingSafeEqual(digest(a), digest(b));
+const hasToken = (h: IncomingMessage['headers']) => same(String(h['x-talentflow-token'] ?? ''), TOKEN);
+function isRecruiter(h: IncomingMessage['headers']): boolean {
+  if (!UI_PASSWORD || hasToken(h)) return true;
+  const [scheme, value] = String(h.authorization ?? '').split(' ');
+  if (scheme !== 'Basic' || !value) return false;
+  const text = Buffer.from(value, 'base64').toString('utf8');
+  return same(text.slice(text.indexOf(':') + 1), UI_PASSWORD);
+}
+
+/** A number, or null when it is missing or not a number. 0 stays 0. */
+function num(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/** Keep the skills the scorer knows; report the rest. */
+function cleanSkills(raw: unknown): { valid: Array<{ skill: string; proficiency: number }>; dropped: string[] } {
+  const valid: Array<{ skill: string; proficiency: number }> = [];
+  const dropped: string[] = [];
+  for (const s of Array.isArray(raw) ? raw : []) {
+    const skill = typeof s === 'string' ? s : s?.skill;
+    if (!skill) continue;
+    if (!(SKILLS_CATALOG as readonly string[]).includes(skill)) dropped.push(String(skill));
+    else if (!valid.some(v => v.skill === skill)) {
+      valid.push({ skill, proficiency: Math.max(1, Math.min(5, num(s?.proficiency) ?? 3)) });
+    }
+  }
+  return { valid, dropped };
+}
+
+/** Score a candidate against the open roles and replace the stored matches. */
+function rescore(id: number) {
+  const matches = scoreCandidate(one<CandidateRow>('SELECT * FROM candidates WHERE id = ?', id)!);
+  inTransaction(() => {
+    run('DELETE FROM matches WHERE candidate_id = ?', id);
+    for (const m of matches) {
+      run(`INSERT INTO matches (candidate_id, project_id, score, breakdown, segment, rank, strong)
+           VALUES (?,?,?,?,?,?,?)`,
+        id, m.project_id, m.score, JSON.stringify(m.breakdown), m.segment, m.rank, m.strong ? 1 : 0);
+    }
+  });
+  return matches;
+}
+
 // ---------- static ----------
 const MIME: Record<string, string> = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json' };
 function serveStatic(res: ServerResponse, file: string) {
-  const path = join(ROOT, 'static', file);
-  if (!existsSync(path)) { json(res, 404, { error: 'not found' }); return; }
+  const base = join(ROOT, 'static') + sep;
+  const path = join(base, file);
+  if (!path.startsWith(base) || !statSync(path, { throwIfNoEntry: false })?.isFile()) {
+    json(res, 404, { error: 'not found' }); return;
+  }
   res.writeHead(200, { 'Content-Type': MIME[extname(path)] || 'text/plain', 'Cache-Control': 'no-store' });
   res.end(readFileSync(path));
 }
@@ -61,15 +115,16 @@ route('POST', '/api/candidates', (req, res) => {
   const b = req.body || {};
   if (!b.email || !b.name || !b.cv_text) { json(res, 422, { error: 'missing name/email/cv_text' }); return; }
   const [wf, ex] = prov(b);
-  const existing = one<CandidateRow & { status: string }>('SELECT * FROM candidates WHERE email = ?', b.email);
+  const email = String(b.email).trim();
+  const existing = one<CandidateRow & { status: string }>('SELECT * FROM candidates WHERE lower(email) = lower(?)', email);
   if (existing) {
-    logEvent('candidate.duplicate_intake', 'candidate', existing.id, 'n8n', { email: b.email }, wf, ex);
+    logEvent('candidate.duplicate_intake', 'candidate', existing.id, 'n8n', { email }, wf, ex);
     json(res, 200, { candidate: existing, duplicate: true });
     return;
   }
   const id = run(
-    'INSERT INTO candidates (email, name, cv_text, source, intake_workflow, intake_execution_id) VALUES (?,?,?,?,?,?)',
-    b.email, b.name, b.cv_text, b.source || 'form', wf, ex);
+    'INSERT INTO candidates (email, name, cv_text, source, personality, intake_workflow, intake_execution_id) VALUES (?,?,?,?,?,?,?)',
+    email, b.name, b.cv_text, b.source || 'form', b.personality ? JSON.stringify(b.personality) : null, wf, ex);
   logEvent('candidate.received', 'candidate', id, 'n8n', { name: b.name, source: b.source }, wf, ex);
   json(res, 201, { candidate: one('SELECT * FROM candidates WHERE id = ?', id), duplicate: false });
 }, true);
@@ -97,24 +152,18 @@ route('POST', '/api/candidates/:id/profile', (req, res) => {
   if (!cand) { json(res, 404, { error: 'unknown candidate' }); return; }
 
   // Validate extracted skills against the catalog; drop unknowns (record them).
-  const raw = Array.isArray(b.skills) ? b.skills : [];
-  const valid: Array<{ skill: string; proficiency: number }> = [];
-  const dropped: string[] = [];
-  for (const s of raw) {
-    if ((SKILLS_CATALOG as readonly string[]).includes(s.skill)) {
-      valid.push({ skill: s.skill, proficiency: Math.max(1, Math.min(5, Number(s.proficiency) || 3)) });
-    } else if (s.skill) dropped.push(s.skill);
-  }
+  const { valid, dropped } = cleanSkills(b.skills);
   const level = (LEVELS as readonly string[]).includes(b.level) ? b.level : 'L3';
   const role = (EMPLOYEE_ROLES as readonly string[]).includes(b.role_category) ? b.role_category : 'Junior';
   const domain = (EMPLOYEE_DOMAINS as readonly string[]).includes(b.primary_domain) ? b.primary_domain : 'Undecided';
   const extraction = { model: b.model || 'unknown', confidence: b.confidence ?? null, dropped_skills: dropped };
 
   run(`UPDATE candidates SET level=?, role_category=?, years_experience=?, primary_domain=?,
-        skills=?, personality=?, education=?, extraction=?, status='parsed',
+        skills=?, personality=COALESCE(?, personality), education=?, extraction=?,
+        status=CASE WHEN status='received' THEN 'parsed' ELSE status END,
         updated_at=datetime('now'), profile_execution_id=? WHERE id=?`,
-    level, role, Number(b.years_experience) || null, domain,
-    JSON.stringify(valid), JSON.stringify(b.personality || null),
+    level, role, num(b.years_experience), domain,
+    JSON.stringify(valid), b.personality ? JSON.stringify(b.personality) : null,
     JSON.stringify(b.education || null), JSON.stringify(extraction), ex, id);
   logEvent('candidate.profile_extracted', 'candidate', id, 'n8n',
     { level, role, skills: valid.length, dropped }, wf, ex);
@@ -127,14 +176,10 @@ route('POST', '/api/candidates/:id/score', (req, res) => {
   const [wf, ex] = prov(b);
   const cand = one<CandidateRow>('SELECT * FROM candidates WHERE id = ?', id);
   if (!cand) { json(res, 404, { error: 'unknown candidate' }); return; }
-  const matches = scoreCandidate(cand);
-  run('DELETE FROM matches WHERE candidate_id = ?', id);
-  for (const m of matches) {
-    run(`INSERT INTO matches (candidate_id, project_id, score, breakdown, segment, rank, strong)
-         VALUES (?,?,?,?,?,?,?)`,
-      id, m.project_id, m.score, JSON.stringify(m.breakdown), m.segment, m.rank, m.strong ? 1 : 0);
-  }
-  run("UPDATE candidates SET status='scored', score_execution_id=?, updated_at=datetime('now') WHERE id=?", ex, id);
+  const matches = rescore(id);
+  // Scoring again must not undo a review in progress or a recruiter's decision.
+  run(`UPDATE candidates SET status=CASE WHEN status IN ('received','parsed') THEN 'scored' ELSE status END,
+        score_execution_id=?, updated_at=datetime('now') WHERE id=?`, ex, id);
   const strong = matches.filter(m => m.strong).length;
   logEvent('candidate.scored', 'candidate', id, 'n8n',
     { top: matches[0]?.score, strong_matches: strong, segment: matches[0]?.segment }, wf, ex);
@@ -197,15 +242,24 @@ route('POST', '/api/review-tasks', (req, res) => {
 route('POST', '/api/outcomes', (req, res) => {
   const b = req.body || {};
   const [wf, ex] = prov(b);
+  const cid = Number(b.candidate_id);
+  if (!one('SELECT id FROM candidates WHERE id = ?', cid)) { json(res, 404, { error: 'unknown candidate' }); return; }
+  if (!b.kind) { json(res, 422, { error: 'missing kind' }); return; }
+  const last = one<any>('SELECT * FROM review_tasks WHERE candidate_id = ? ORDER BY id DESC LIMIT 1', cid);
+  if (last?.status === 'decided') {
+    // The app already has this decision: either it logged the outcome itself
+    // because n8n could not be reached, or n8n is only now reporting a timeout.
+    const logged = one<{ id: number }>('SELECT id FROM outcomes WHERE candidate_id = ? AND kind = ? AND at >= ?', cid, b.kind, last.decided_at);
+    if (b.kind === 'escalated' || logged) { json(res, 200, { id: logged?.id ?? null, skipped: 'already decided' }); return; }
+  }
   const id = run('INSERT INTO outcomes (candidate_id, kind, detail, actor) VALUES (?,?,?,?)',
-    Number(b.candidate_id), b.kind, JSON.stringify(b.detail ?? null), b.actor || 'n8n');
-  // SLA breach: the workflow's Wait timed out with no decision — surface it on
+    cid, b.kind, JSON.stringify(b.detail ?? null), b.actor || 'n8n');
+  // SLA breach: the workflow's Wait timed out with no decision. Show it on
   // the review task itself, not just the outcome log.
   if (b.kind === 'escalated') {
-    run("UPDATE review_tasks SET status='escalated' WHERE candidate_id = ? AND status = 'open'",
-      Number(b.candidate_id));
+    run("UPDATE review_tasks SET status='escalated' WHERE candidate_id = ? AND status = 'open'", cid);
   }
-  logEvent(`outcome.${b.kind}`, 'candidate', Number(b.candidate_id), b.actor || 'n8n', b.detail, wf, ex);
+  logEvent(`outcome.${b.kind}`, 'candidate', cid, b.actor || 'n8n', b.detail, wf, ex);
   json(res, 201, { id });
 }, true);
 
@@ -277,7 +331,8 @@ route('POST', '/api/review-tasks/:id/decision', async (req, res) => {
   const b = req.body || {};
   const task = one<any>('SELECT * FROM review_tasks WHERE id = ?', id);
   if (!task) { json(res, 404, { error: 'unknown review task' }); return; }
-  if (task.status !== 'open') { json(res, 409, { error: `task is ${task.status}` }); return; }
+  // A late decision still counts: escalated only means the 48 h wait ran out.
+  if (task.status === 'decided') { json(res, 409, { error: `task is ${task.status}` }); return; }
   if (!['advance', 'reject'].includes(b.decision)) { json(res, 422, { error: 'decision must be advance|reject' }); return; }
   const actor = b.decided_by || 'recruiter';
 
@@ -288,14 +343,20 @@ route('POST', '/api/review-tasks/:id/decision', async (req, res) => {
   logEvent(`review.${b.decision}`, 'candidate', task.candidate_id, actor,
     { chosen_project: b.chosen_project_id, note: b.note });
 
-  let resumed = false, detail = 'no resume_url';
-  if (task.resume_url) {
+  let resumed = false, detail = task.status === 'escalated' ? 'the 48 h wait had already ended' : 'no resume_url';
+  if (task.resume_url && task.status === 'open') {
     ({ ok: resumed, detail } = await n8n.resumeWait(task.resume_url, {
       review_task_id: id, candidate_id: task.candidate_id, decision: b.decision,
       chosen_project_id: b.chosen_project_id || null, decided_by: actor, note: b.note || null,
     }));
   }
-  if (!resumed) logEvent('review.resume_failed', 'review_task', id, 'app', { detail });
+  if (!resumed) {
+    // Nothing is waiting in n8n, so the app logs the outcome itself.
+    run('INSERT INTO outcomes (candidate_id, kind, detail, actor) VALUES (?,?,?,?)',
+      task.candidate_id, b.decision === 'advance' ? 'advanced' : 'rejected',
+      JSON.stringify({ chosen_project: b.chosen_project_id || null, decided_by: actor, note: b.note || null }), actor);
+    logEvent('review.resume_failed', 'review_task', id, 'app', { detail });
+  }
   json(res, 200, { id, decision: b.decision, n8n_resumed: resumed, n8n_detail: detail });
 });
 
@@ -306,15 +367,34 @@ route('POST', '/api/candidates/:id/correct-profile', (req, res) => {
   const c = one<any>('SELECT * FROM candidates WHERE id = ?', id);
   if (!c) { json(res, 404, { error: 'unknown candidate' }); return; }
   const actor = b.actor || 'recruiter';
-  const fields: string[] = [];
-  for (const f of ['level', 'role_category', 'primary_domain']) {
-    if (b[f] != null) { run(`UPDATE candidates SET ${f}=? WHERE id=?`, b[f], id); fields.push(f); }
+  // The scorer compares exact names, so a value outside the catalog would
+  // silently score zero. Refuse it instead.
+  const allowed: Record<string, readonly string[]> = { level: LEVELS, role_category: EMPLOYEE_ROLES, primary_domain: EMPLOYEE_DOMAINS };
+  const changes: Record<string, string | number> = {};
+  for (const [field, values] of Object.entries(allowed)) {
+    if (b[field] == null) continue;
+    if (!values.includes(b[field])) { json(res, 422, { error: `${field} must be one of: ${values.join(', ')}` }); return; }
+    changes[field] = b[field];
   }
-  if (Array.isArray(b.skills)) { run('UPDATE candidates SET skills=? WHERE id=?', JSON.stringify(b.skills), id); fields.push('skills'); }
+  if (b.years_experience != null) {
+    const years = num(b.years_experience);
+    if (years === null) { json(res, 422, { error: 'years_experience must be a number, 0 or more' }); return; }
+    changes.years_experience = years;
+  }
+  if (Array.isArray(b.skills)) {
+    const { valid, dropped } = cleanSkills(b.skills);
+    if (dropped.length) { json(res, 422, { error: `not in the skill catalog: ${dropped.join(', ')}` }); return; }
+    changes.skills = JSON.stringify(valid);
+  }
+  const fields = Object.keys(changes);
+  if (!fields.length) { json(res, 422, { error: 'nothing to correct' }); return; }
+  run(`UPDATE candidates SET ${fields.map(x => `${x}=?`).join(', ')}, updated_at=datetime('now') WHERE id=?`,
+    ...Object.values(changes), id);
+  const matches = rescore(id);
   run('INSERT INTO outcomes (candidate_id, kind, detail, actor) VALUES (?,?,?,?)',
     id, 'profile_corrected', JSON.stringify({ fields }), actor);
-  logEvent('candidate.profile_corrected', 'candidate', id, actor, { fields });
-  json(res, 200, { id, corrected: fields });
+  logEvent('candidate.profile_corrected', 'candidate', id, actor, { fields, top: matches[0]?.score });
+  json(res, 200, { id, corrected: fields, matches });
 });
 
 route('GET', '/api/projects', (_req, res) => {
@@ -323,7 +403,7 @@ route('GET', '/api/projects', (_req, res) => {
 route('GET', '/api/reports', (_req, res) => json(res, 200, q('SELECT * FROM reports ORDER BY created_at DESC LIMIT 30')));
 route('GET', '/api/dead-letters', (_req, res) => json(res, 200, q('SELECT * FROM dead_letters ORDER BY received_at DESC LIMIT 100')));
 route('GET', '/api/events', (req, res) => {
-  const limit = Math.min(Number(req.query.get('limit')) || 120, 400);
+  const limit = Math.max(1, Math.min(Math.trunc(Number(req.query.get('limit'))) || 120, 400));
   json(res, 200, q<any>('SELECT * FROM events ORDER BY at DESC, id DESC LIMIT ?', limit)
     .map(e => ({ ...e, detail: e.detail ? JSON.parse(e.detail) : null })));
 });
@@ -380,33 +460,45 @@ route('POST', '/api/simulate/:persona', async (req, res) => {
 function readBody(req: IncomingMessage): Promise<any> {
   return new Promise(resolve => {
     let data = '';
+    req.setEncoding('utf8');   // a letter can be split over two chunks
     req.on('data', c => (data += c));
-    req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch { resolve({ __parse_error: true, raw: data }); } });
+    req.on('end', () => { try { resolve((data && JSON.parse(data)) || {}); } catch { resolve({ __parse_error: true, raw: data }); } });
   });
 }
 
-const server = createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://localhost:${PORT}`);
+async function handle(req: IncomingMessage, res: ServerResponse) {
+  let url: URL;
+  try { url = new URL(`http://localhost${req.url || '/'}`); decodeURIComponent(url.pathname); }
+  catch { json(res, 400, { error: 'bad address' }); return; }
   const path = url.pathname;
-  if (path === '/' ) { serveStatic(res, 'index.html'); return; }
-  if (path.startsWith('/static/')) { serveStatic(res, path.slice(8)); return; }
 
-  for (const r of routes) {
-    if (r.method !== req.method) continue;
-    const m = r.pattern.exec(path);
-    if (!m) continue;
-    if (r.guarded && req.headers['x-talentflow-token'] !== TOKEN) { json(res, 401, { error: 'bad or missing X-TalentFlow-Token' }); return; }
-    const params: Record<string, string> = {};
-    r.keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1])));
-    const body = (req.method === 'POST' || req.method === 'PUT') ? await readBody(req) : undefined;
-    try { await r.handler({ method: req.method!, path, query: url.searchParams, body, params, headers: req.headers }, res); }
-    catch (e) { json(res, 500, { error: (e as Error).message, stack: (e as Error).stack }); }
-    return;
+  const match = routes.map(r => ({ r, m: r.method === req.method ? r.pattern.exec(path) : null })).find(x => x.m);
+  if (match?.r.guarded) {
+    if (!hasToken(req.headers)) { json(res, 401, { error: 'bad or missing X-TalentFlow-Token' }); return; }
+  } else if (!isRecruiter(req.headers)) {
+    res.setHeader('WWW-Authenticate', 'Basic realm="TalentFlow", charset="UTF-8"');
+    json(res, 401, { error: 'password needed' }); return;
   }
-  json(res, 404, { error: 'not found', path });
+  if (path === '/') { serveStatic(res, 'index.html'); return; }
+  if (path.startsWith('/static/')) { serveStatic(res, decodeURIComponent(path.slice(8))); return; }
+  if (!match) { json(res, 404, { error: 'not found', path }); return; }
+
+  const params: Record<string, string> = {};
+  match.r.keys.forEach((k, i) => (params[k] = decodeURIComponent(match.m![i + 1])));
+  const body = (req.method === 'POST' || req.method === 'PUT') ? await readBody(req) : undefined;
+  await match.r.handler({ method: req.method!, path, query: url.searchParams, body, params, headers: req.headers }, res);
+}
+
+const server = createServer((req, res) => {
+  handle(req, res).catch(e => {
+    console.error(`${req.method} ${req.url}`, e);   // details stay in the server log
+    if (res.headersSent) res.end(); else json(res, 500, { error: 'internal error' });
+  });
 });
 
 server.listen(PORT, () => {
   console.log(`TalentFlow on http://localhost:${PORT}`);
+  if (TOKEN === DEFAULT_TOKEN) console.warn('WARNING: TALENTFLOW_API_TOKEN still has the public example value. Change it in .env.');
+  if (!UI_PASSWORD) console.warn('Note: no TALENTFLOW_UI_PASSWORD, so anyone who can reach this port sees the candidates.');
   console.log(`Projects seeded: ${(one<{ n: number }>("SELECT COUNT(*) AS n FROM projects WHERE status='pipeline'")?.n) || 0} pipeline roles`);
 });
